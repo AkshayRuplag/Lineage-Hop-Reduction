@@ -49,7 +49,16 @@ import argparse
 # ---------------------------------------------------------------------------
 
 def remove_block_comments(sql: str) -> str:
-    """Remove /* ... */ block comments, handling nesting and respecting string literals."""
+    """
+    Remove /* ... */ block comments, respecting string literals.
+
+    Oracle does NOT support nested block comments — the first */ encountered
+    always closes the most recent /*, even if another /* appears in between
+    (e.g. leftover debug text like "/* SELECT .../*, FOO */"). Treating such
+    comments as nested (requiring a second */) causes the "comment" to never
+    close, silently swallowing the rest of the file. So we match Oracle's
+    non-nesting behavior: exit on the first */ found after an opening /*.
+    """
     result = []
     i = 0
     in_string = False
@@ -68,17 +77,11 @@ def remove_block_comments(sql: str) -> str:
                 result.append(sql[i])
                 i += 1
         elif not in_string and sql[i:i+2] == '/*':
-            depth = 1
             i += 2
-            while i < len(sql) and depth > 0:
-                if sql[i:i+2] == '/*':
-                    depth += 1
-                    i += 2
-                elif sql[i:i+2] == '*/':
-                    depth -= 1
-                    i += 2
-                else:
-                    i += 1
+            while i < len(sql) and sql[i:i+2] != '*/':
+                i += 1
+            i += 2  # skip the closing */ (or clamp to len(sql) if unterminated)
+            i = min(i, len(sql))
         else:
             result.append(sql[i])
             i += 1
@@ -121,7 +124,17 @@ def remove_line_comments(sql: str) -> str:
 # ---------------------------------------------------------------------------
 
 def split_statements(sql: str) -> list:
-    """Split SQL into statements by semicolons, respecting string literals and parens."""
+    """Split SQL into statements by semicolons, respecting string literals and parens.
+
+    Some source files are HTML-entity-encoded (no literal quote chars at all —
+    &apos; &quot; &lt; &gt; &amp; stand in for ' " < > &). Every one of those
+    entities ends in a literal ';', which would otherwise be misread as a
+    statement terminator wherever it sits outside parens (e.g. a bare
+    "SELECT ... CURRENT_DAY.&quot;Col&quot;" in a top-level SELECT list),
+    silently truncating the statement. Skip whole entities atomically so their
+    embedded ';' is never treated as a terminator.
+    """
+    _ENTITY_RE = re.compile(r'&(?:apos|quot|lt|gt|amp|#\d+|#x[0-9a-fA-F]+);')
     statements = []
     current = []
     in_string = False
@@ -129,7 +142,11 @@ def split_statements(sql: str) -> list:
     i = 0
     while i < len(sql):
         ch = sql[i]
-        if not in_string and ch == "'":
+        m = _ENTITY_RE.match(sql, i) if ch == '&' else None
+        if m:
+            current.append(m.group(0))
+            i = m.end()
+        elif not in_string and ch == "'":
             in_string = True
             current.append(ch)
             i += 1

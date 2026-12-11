@@ -39,12 +39,13 @@ OUTPUT_JSON = OUTPUT_DIR / "script_summaries_all.json"
 OUTPUT_CONSOLIDATED = OUTPUT_DIR / "hop_reduction_from_summaries_all.json"
 
 # Files to skip (generic dispatchers / too large to be useful per-script)
+# TEMP: cleared for one-off backfill run of missing summaries (restore after run).
 SKIP_FILES = {
-    "pkg_grp_load_difw.sql",
-    "pkg_grp_load_difw_pd.sql",
-    "PKG_GRP_LOAD_DIFW.sql",
-    "PKG_GRP_LOAD_DIFW_PD.sql",
-    "PROC_REFRESH_GRP_M_VIEW_TBLS.sql",
+    # "pkg_grp_load_difw.sql",
+    # "pkg_grp_load_difw_pd.sql",
+    # "PKG_GRP_LOAD_DIFW.sql",
+    # "PKG_GRP_LOAD_DIFW_PD.sql",
+    # "PROC_REFRESH_GRP_M_VIEW_TBLS.sql",
 }
 
 # Max characters per LLM call (~4 chars/token, target <120K tokens input)
@@ -419,11 +420,11 @@ def consolidate_hop_reductions(summaries: dict) -> dict:
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
-def get_priority_files() -> list[Path]:
+def get_priority_files(source_dir: Path = SQL_META_DIR) -> list[Path]:
     """Return list of SQL/TXT files to process, skipping exclusions."""
     files = []
     for ext in ("*.sql", "*.txt"):
-        for f in SQL_META_DIR.glob(ext):
+        for f in source_dir.glob(ext):
             if f.name.lower() not in {s.lower() for s in SKIP_FILES}:
                 files.append(f)
     return sorted(files, key=lambda f: f.stat().st_size)  # smallest first
@@ -434,6 +435,23 @@ def main():
     parser.add_argument("--file", help="Process a single file by name")
     parser.add_argument("--dry-run", action="store_true", help="List files without processing")
     parser.add_argument("--resume", action="store_true", help="Skip already-summarized files")
+    parser.add_argument(
+        "--source-dir",
+        default=str(SQL_META_DIR),
+        help="Directory of SQL/TXT scripts to summarize (default: All_Metadata)",
+    )
+    parser.add_argument(
+        "--output",
+        default=str(OUTPUT_JSON),
+        help="Path to per-script summaries JSON. If it already exists, new results are "
+             "appended/merged into it (default: output/script_summaries_all.json)",
+    )
+    parser.add_argument(
+        "--append",
+        action="store_true",
+        help="Merge results into an existing --output file instead of overwriting it "
+             "(implies --resume semantics for files already present)",
+    )
     parser.add_argument(
         "--workers",
         type=int,
@@ -446,28 +464,38 @@ def main():
         print("ERROR: --workers must be >= 1")
         sys.exit(1)
 
+    source_dir = Path(args.source_dir)
+    output_json = Path(args.output)
+    output_consolidated = (
+        OUTPUT_CONSOLIDATED
+        if output_json == OUTPUT_JSON
+        else output_json.with_name(output_json.stem + "_hop_reduction.json")
+    )
+    # Appending into an existing file implies resume-style skip of already-done entries
+    do_resume = args.resume or (args.append and output_json.exists())
+
     # Verify metadata directory exists
-    if not SQL_META_DIR.exists():
-        print(f"ERROR: Metadata directory not found: {SQL_META_DIR}")
+    if not source_dir.exists():
+        print(f"ERROR: Metadata directory not found: {source_dir}")
         sys.exit(1)
 
-    files = get_priority_files()
+    files = get_priority_files(source_dir)
     
     if not files:
-        print(f"ERROR: No SQL/TXT files found in {SQL_META_DIR}")
+        print(f"ERROR: No SQL/TXT files found in {source_dir}")
         sys.exit(1)
 
     if args.file:
         files = [f for f in files if f.name == args.file]
         if not files:
-            print(f"File '{args.file}' not found in {SQL_META_DIR}")
+            print(f"File '{args.file}' not found in {source_dir}")
             sys.exit(1)
 
     skip_set = {s.lower() for s in SKIP_FILES}
     total_to_process = len([f for f in files if f.name.lower() not in skip_set])
     
     print(f"=== SQL Script Summarizer (All Metadata) ===")
-    print(f"Source: {SQL_META_DIR}")
+    print(f"Source: {source_dir}")
     print(f"Total files found: {len(files)}")
     print(f"Files to process: {total_to_process}")
     print(f"Files to skip: {len(files) - total_to_process}\n")
@@ -483,25 +511,25 @@ def main():
         print("\n(dry-run mode - no LLM calls made)")
         return
 
-    # Load existing summaries if resuming
+    # Load existing summaries if resuming/appending
     existing = {}
-    if args.resume and OUTPUT_JSON.exists():
+    if do_resume and output_json.exists():
         try:
-            with open(OUTPUT_JSON, "r", encoding="utf-8") as f:
+            with open(output_json, "r", encoding="utf-8") as f:
                 existing = json.load(f)
-            print(f"\nResuming: {len(existing)} scripts already summarized")
+            print(f"\nResuming/Appending: {len(existing)} scripts already in {output_json.name}")
         except (json.JSONDecodeError, IOError) as e:
             print(f"WARNING: Could not load existing summaries: {e}")
             existing = {}
-    elif OUTPUT_JSON.exists() and not args.resume:
-        print(f"\nNote: {OUTPUT_JSON} exists. Use --resume to skip already-processed files.")
+    elif output_json.exists() and not do_resume:
+        print(f"\nNote: {output_json} exists. Use --resume/--append to merge instead of overwriting.")
 
     client = get_client()
     deployment = get_deployment()
     print(f"\nUsing deployment: {deployment}")
     print(f"Output files:")
-    print(f"  Per-script: {OUTPUT_JSON}")
-    print(f"  Consolidated: {OUTPUT_CONSOLIDATED}\n")
+    print(f"  Per-script: {output_json}")
+    print(f"  Consolidated: {output_consolidated}\n")
     print(f"Execution mode: {'parallel' if args.workers > 1 else 'sequential'} ({args.workers} workers)\n")
 
     summaries = dict(existing)
@@ -516,7 +544,7 @@ def main():
         if filepath.name.lower() in skip_set:
             skipped_count += 1
             continue
-        if args.resume and filepath.name in existing:
+        if do_resume and filepath.name in existing:
             print(f"[{i}/{len(files)}] SKIP (already done): {filepath.name}")
             resume_skipped_count += 1
             continue
@@ -537,7 +565,7 @@ def main():
 
             summaries[file_name] = result
             OUTPUT_DIR.mkdir(exist_ok=True)
-            with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
+            with open(output_json, "w", encoding="utf-8") as f:
                 json.dump(summaries, f, indent=2, ensure_ascii=False)
     else:
         with ThreadPoolExecutor(max_workers=args.workers) as executor:
@@ -564,13 +592,13 @@ def main():
 
                 summaries[file_name] = result
                 OUTPUT_DIR.mkdir(exist_ok=True)
-                with open(OUTPUT_JSON, "w", encoding="utf-8") as f:
+                with open(output_json, "w", encoding="utf-8") as f:
                     json.dump(summaries, f, indent=2, ensure_ascii=False)
 
     # Consolidate hop reduction recommendations
     print(f"\n=== Consolidating hop reduction opportunities ===")
     consolidated = consolidate_hop_reductions(summaries)
-    with open(OUTPUT_CONSOLIDATED, "w", encoding="utf-8") as f:
+    with open(output_consolidated, "w", encoding="utf-8") as f:
         json.dump(consolidated, f, indent=2, ensure_ascii=False)
 
     print(f"Total files found: {len(files)}")
@@ -584,8 +612,8 @@ def main():
     print(f"  Total findings extracted: {consolidated['total_findings']}")
     print(f"  Scripts with findings: {consolidated['scripts_with_findings']}")
     print(f"\nOutputs:")
-    print(f"  Per-script summaries: {OUTPUT_JSON}")
-    print(f"  Consolidated recommendations: {OUTPUT_CONSOLIDATED}")
+    print(f"  Per-script summaries: {output_json}")
+    print(f"  Consolidated recommendations: {output_consolidated}")
 
 
 if __name__ == "__main__":
